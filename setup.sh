@@ -45,8 +45,11 @@ fi
 TMP_PY="$(mktemp)"
 trap 'rm -f "$TMP_PY"' EXIT
 cat > "$TMP_PY" <<'PYEOF'
+import json
+import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit, urlunsplit
 import yaml
 
 B = "\033[1m"
@@ -57,6 +60,21 @@ Y = "\033[33m"
 R = "\033[31m"
 X = "\033[0m"
 W = 40
+
+UPPER_TOKENS = {
+    "rs", "gt", "gtr", "amg", "bmw", "suv", "rc", "hw", "vw",
+    "mg", "tv", "led", "jdm", "ev", "xr", "se", "xl", "dx",
+}
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 13; Mobile) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Mobile Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
+}
 
 DEFAULTS = {
     "pincode": "",
@@ -80,6 +98,117 @@ DEFAULTS = {
         "termux": {"enabled": False},
     },
 }
+
+def clean_url(url, keep_query=False):
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        if url.lower().startswith(("firstcry.com", "www.firstcry.com", "fclinks.firstcry.com")):
+            url = "https://" + url
+        else:
+            return url
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path.rstrip("/")
+    query = parts.query if keep_query else ""
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+def _smart_word(w):
+    low = w.lower()
+    if low in UPPER_TOKENS:
+        return low.upper()
+    if re.search(r"[a-z]", low) and re.search(r"\d", low):
+        return low.upper()
+    return low.capitalize()
+
+def product_name_from_url(url):
+    parts = [unquote(p) for p in urlsplit(url).path.split("/") if p]
+    if not parts:
+        return ""
+    if parts[-1].lower() == "product-detail":
+        parts = parts[:-1]
+    slug = ""
+    for i, seg in enumerate(parts):
+        if re.fullmatch(r"\d{6,}", seg) and i > 0:
+            slug = parts[i - 1]
+            break
+    if not slug:
+        for seg in reversed(parts):
+            if not re.fullmatch(r"\d+", seg):
+                slug = seg
+                break
+    slug = re.sub(r"[-_]+", " ", slug).strip()
+    if not slug or (" " not in slug and len(slug) <= 10):
+        return ""
+    return " ".join(_smart_word(w) for w in slug.split())
+
+def _extract_title_from_html(html):
+    try:
+        from bs4 import BeautifulSoup
+    except Exception:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all("script", type=re.compile("ld\\+json", re.I)):
+        raw = (tag.string or tag.get_text() or "").strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            obj = stack.pop(0)
+            if isinstance(obj, dict):
+                otype = obj.get("@type")
+                types = otype if isinstance(otype, list) else [otype]
+                if any(str(t).lower() == "product" for t in types):
+                    nm = str(obj.get("name") or "").strip()
+                    if nm:
+                        return nm
+                graph = obj.get("@graph")
+                if isinstance(graph, list):
+                    stack.extend(graph)
+            elif isinstance(obj, list):
+                stack.extend(obj)
+    og_t = soup.find("meta", property="og:title")
+    if og_t and og_t.get("content"):
+        name = str(og_t.get("content")).strip()
+    else:
+        h1 = soup.find("h1")
+        if h1:
+            name = " ".join(h1.get_text(" ", strip=True).split())
+        elif soup.title:
+            name = soup.title.get_text(" ", strip=True)
+        else:
+            return ""
+    name = re.sub(r"\s*[-|]\s*firstcry.*$", "", name, flags=re.I).strip()
+    low = name.lower()
+    if not name or any(bad in low for bad in ("access denied", "cloudflare", "verify you are human", "firstcry.com")):
+        return ""
+    return name
+
+def resolve_link_info(url):
+    final_url = url
+    name = ""
+    if "firstcry.com" in url.lower():
+        try:
+            import requests
+            resp = requests.get(url, headers=DEFAULT_HEADERS, timeout=7, allow_redirects=True)
+            cand = clean_url(str(resp.url))
+            if "firstcry.com" in cand.lower() and (
+                "product-detail" in cand.lower() or re.search(r"/\d{6,}(?:/|$)", cand)
+            ):
+                final_url = cand
+            if resp.status_code == 200 and len(resp.text or "") > 1200:
+                name = _extract_title_from_html(resp.text)
+        except Exception:
+            pass
+    if not name:
+        name = product_name_from_url(final_url) or product_name_from_url(url) or "Name fetch failed (will check on run)"
+    return final_url, name
 
 def clear_screen():
     if sys.stdout.isatty():
@@ -150,6 +279,27 @@ def mask_token(tok):
 def short_url(u):
     return u if len(u) <= 32 else f"{u[:14]}...{u[-14:]}"
 
+def add_product_link(raw_url, urls, url_names):
+    cleaned = clean_url(raw_url)
+    if "firstcry.com" not in cleaned.lower():
+        print(f"  {Y}!{X} Note: This does not look like a firstcry.com link.")
+    if cleaned in urls:
+        print(f"  {Y}!{X} Already added: {B}{url_names.get(cleaned, short_url(cleaned))}{X}\n")
+        return False
+    print(f"  {D}• Detecting product name...{X}", flush=True)
+    final_url, pname = resolve_link_info(cleaned)
+    if final_url in urls:
+        print(f"  {Y}!{X} Already added: {B}{url_names.get(final_url, pname)}{X}\n")
+        return False
+    urls.append(final_url)
+    url_names[final_url] = pname
+    print(f"  {G}✓{X} Added link #{len(urls)}")
+    print(f"    {B}Product:{X} {C}{pname}{X}")
+    if final_url != raw_url:
+        print(f"    {D}Cleaned: {short_url(final_url)}{X}")
+    print()
+    return True
+
 cfg = dict(DEFAULTS)
 cfg["alerts"] = {"telegram": dict(DEFAULTS["alerts"]["telegram"]), "termux": dict(DEFAULTS["alerts"]["termux"])}
 
@@ -162,23 +312,15 @@ print(f"{D}• Blank Enter   -> All Hot Wheels{X}")
 print(f"{D}• FirstCry Link -> Only those car(s){X}\n")
 
 urls = []
+url_names = {}
 first = input(f"{C}›{X} Specific Link {D}(Enter to skip){X}: ").strip()
 
 if first:
-    if "firstcry.com" not in first.lower():
-        print(f"  {Y}!{X} Note: This does not look like a firstcry.com link.")
-    urls.append(first)
-    print(f"  {G}✓{X} Added link #1\n")
+    add_product_link(first, urls, url_names)
 
     while ask_yn("Another one to add?"):
-        nxt = ask_nonempty(f"Link #{len(urls) + 1}: ")
-        if nxt in urls:
-            print(f"  {Y}!{X} This link is already added.")
-            continue
-        if "firstcry.com" not in nxt.lower():
-            print(f"  {Y}!{X} Note: This does not look like a firstcry.com link.")
-        urls.append(nxt)
-        print(f"  {G}✓{X} Added link #{len(urls)}\n")
+        nxt_raw = ask_nonempty(f"Link #{len(urls) + 1}: ")
+        add_product_link(nxt_raw, urls, url_names)
 
     cfg["search_queries"] = []
     cfg["search_urls"] = []
@@ -223,7 +365,8 @@ print(f"  {B}Pincode  :{X} {cfg['pincode'] or 'All India (not set)'}")
 if urls:
     print(f"  {B}Mode     :{X} {G}{len(urls)} Specific Car(s) Only{X}")
     for i, u in enumerate(urls, 1):
-        print(f"             {D}{i}. {short_url(u)}{X}")
+        print(f"             {C}{i}. {url_names.get(u, short_url(u))}{X}")
+        print(f"                {D}{short_url(u)}{X}")
 else:
     print(f"  {B}Mode     :{X} {C}All Hot Wheels (Search){X}")
 print(f"  {B}Interval :{X} Every {format_interval(interval)}")
