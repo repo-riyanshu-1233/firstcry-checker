@@ -4,6 +4,8 @@
 
 A lightweight Android (**Termux**) watcher that checks **FirstCry** for Hot Wheels stock at your chosen interval (default 3 minutes) and sends **Telegram** alerts when new cars appear or come back in stock. No personal tokens, IDs, or cookies are stored in this repository.
 
+( NOTE : READ IT CAREFULLY FOR PERFECT WORKING) 
+
 ## Quick Setup (Termux)
 
 Tap the **copy icon** on the top-right corner of the code block and paste it into Termux:
@@ -16,7 +18,7 @@ pkg update -y && pkg install -y git python curl && git clone https://github.com/
 
 During setup:
 1. **Pincode (optional)** — Enter a 6-digit pincode label or press **Enter** to skip.
-2. **Hot Wheels Link(s)** — Press **Enter** to track all Hot Wheels search results, or paste a FirstCry product URL and use `Another one to add? (y/n)` to track only selected car(s).
+2. **Hot Wheels Link(s)** — Press **Enter** to track all Hot Wheels search results, or paste a FirstCry product URL (**NOT FROM APP, COPY URL FROM FIRSTCRY WEBSITE AND COPY THE WEB URL THEN PASTE IT TO THE BOT** )and use `Another one to add? (y/n)` to track only selected car(s).
 3. **Check Interval** — Enter how often to check stock in seconds (e.g., `120` = 2 min, `180` = 3 min default, `300` = 5 min; minimum `60`s).
 4. **Telegram Details** — Enter your Bot Token (`@BotFather`, press **Start** in your bot) and User ID (`@userinfobot`).
 
