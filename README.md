@@ -8,7 +8,8 @@ A lightweight Android (**Termux**) watcher that checks **FirstCry** for Hot Whee
 
 ```bash
 pkg update -y && pkg install -y git
-git clone [https://github.com/repo-riyanshu-1233/firstcry-checker.git](https://github.com/repo-riyanshu-1233/firstcry-checker.git) ~/firstcry-checker
+git clone
+https://github.com/repo-riyanshu-1233/firstcry-checker.git ~/firstcry-checker
 cd ~/firstcry-checker
 bash setup.sh
 ```
