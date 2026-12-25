@@ -6,10 +6,10 @@ A lightweight Android (**Termux**) watcher that checks **FirstCry** for Hot Whee
 
 ## Quick Setup (Termux)
 
-Copy and run this **single command** in Termux:
+Tap the **copy icon** on the top-right corner of the code block and paste it into Termux:
 
 ```bash
-pkg update -y && pkg install -y git python curl && git clone [https://github.com/repo-riyanshu-1233/firstcry-checker.git](https://github.com/repo-riyanshu-1233/firstcry-checker.git) ~/firstcry-checker && cd ~/firstcry-checker && chmod +x setup.sh start.sh && bash setup.sh
+pkg update -y && pkg install -y git python curl && git clone https://github.com/repo-riyanshu-1233/firstcry-checker.git ~/firstcry-checker && cd ~/firstcry-checker && chmod +x setup.sh start.sh && bash setup.sh
 ```
 
 > **Note:** Keep `git clone` and the repository URL on the **same line** when copying on mobile.
@@ -22,9 +22,18 @@ During setup:
 
 ## Test & Run
 
+**Send test alert:**
 ```bash
 python bot.py --test-alert
+```
+
+**Run one stock check:**
+```bash
 python bot.py --once
+```
+
+**Start background bot:**
+```bash
 bash start.sh
 ```
 
@@ -42,10 +51,22 @@ If FirstCry blocks or rate-limits requests (HTTP `403`, `429`, `503`, or Cloudfl
 
 ## Useful Commands
 
-- **Live logs:** `tail -f ~/firstcry-checker/bot.log`
+**Live logs:**
+```bash
+tail -f ~/firstcry-checker/bot.log
+```
+
+**Reconfigure:**
+```bash
+bash setup.sh
+```
+
+**Update repo:**
+```bash
+cd ~/firstcry-checker && git pull
+```
+
 - **Stop bot:** Press `Ctrl + C`
-- **Reconfigure:** `bash setup.sh`
-- **Update repo:** `cd ~/firstcry-checker && git pull`
 - **Keep alive:** Set Termux Battery to **Unrestricted**, enable **Autostart**, lock Termux in Recents, and minimize with **Home**.
 
 ## Privacy
