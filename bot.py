@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 import yaml
@@ -31,6 +31,11 @@ GREEN = "\033[32m"
 YELLOW = "\033[33m"
 RED = "\033[31m"
 RESET = "\033[0m"
+
+UPPER_TOKENS = {
+    "rs", "gt", "gtr", "amg", "bmw", "suv", "rc", "hw", "vw",
+    "mg", "tv", "led", "jdm", "ev", "xr", "se", "xl", "dx",
+}
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -115,6 +120,77 @@ def save_config(cfg):
         encoding="utf-8",
     )
     os.replace(tmp, CONFIG_PATH)
+
+
+def clean_url(url, keep_query=False):
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        if url.lower().startswith(("firstcry.com", "www.firstcry.com", "fclinks.firstcry.com")):
+            url = "https://" + url
+        else:
+            return url
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path.rstrip("/")
+    query = parts.query if keep_query else ""
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _smart_word(w):
+    low = w.lower()
+    if low in UPPER_TOKENS:
+        return low.upper()
+    if re.search(r"[a-z]", low) and re.search(r"\d", low):
+        return low.upper()
+    return low.capitalize()
+
+
+def product_name_from_url(url):
+    parts = [unquote(p) for p in urlsplit(url).path.split("/") if p]
+    if not parts:
+        return ""
+    if parts[-1].lower() == "product-detail":
+        parts = parts[:-1]
+    slug = ""
+    for i, seg in enumerate(parts):
+        if re.fullmatch(r"\d{6,}", seg) and i > 0:
+            slug = parts[i - 1]
+            break
+    if not slug:
+        for seg in reversed(parts):
+            if not re.fullmatch(r"\d+", seg):
+                slug = seg
+                break
+    slug = re.sub(r"[-_]+", " ", slug).strip()
+    if not slug or (" " not in slug and len(slug) <= 10):
+        return ""
+    return " ".join(_smart_word(w) for w in slug.split())
+
+
+def clean_url_list(urls, keep_query=False):
+    cleaned = []
+    seen = set()
+    for raw in urls or []:
+        u = clean_url(str(raw), keep_query=keep_query)
+        if u and u not in seen:
+            seen.add(u)
+            cleaned.append(u)
+    return cleaned
+
+
+def normalize_config_urls(cfg):
+    changed = False
+    for key, keep_query in (("watch_urls", False), ("search_urls", True)):
+        if key in cfg and isinstance(cfg.get(key), list):
+            orig = [str(u) for u in cfg[key]]
+            new = clean_url_list(orig, keep_query=keep_query)
+            if new != orig:
+                cfg[key] = new
+                changed = True
+    return changed
 
 
 def load_state():
@@ -219,13 +295,6 @@ def fetch_html(session, url, cfg):
                 pass
 
     return status, html, final_url
-
-
-def clean_url(url):
-    p = urlparse(url)
-    if not p.scheme:
-        return url
-    return f"{p.scheme}://{p.netloc}{p.path}".rstrip("/")
 
 
 def product_id_from_url(url):
@@ -380,7 +449,7 @@ def parse_product_page(html, url):
     pid = f"fc_{jld['sku']}" if jld.get("sku") else product_id_from_url(url)
     return {
         "id": pid,
-        "name": name or "FirstCry Product",
+        "name": name or product_name_from_url(url) or "FirstCry Product",
         "price": price,
         "in_stock": in_stock,
         "url": clean_url(url),
@@ -609,9 +678,9 @@ def run_check_cycle(session, cfg, dump=False):
     found = {}
     errors = []
     blocked = False
-    watch_urls = [str(u).strip() for u in (cfg.get("watch_urls") or []) if str(u).strip()]
+    watch_urls = clean_url_list(cfg.get("watch_urls") or [], keep_query=False)
     search_queries = [str(q).strip() for q in (cfg.get("search_queries") or []) if str(q).strip()]
-    search_urls = [str(u).strip() for u in (cfg.get("search_urls") or []) if str(u).strip()]
+    search_urls = clean_url_list(cfg.get("search_urls") or [], keep_query=True)
 
     for idx, url in enumerate(watch_urls, 1):
         try:
@@ -747,16 +816,22 @@ def main():
     args = parser.parse_args()
 
     cfg = load_config()
+    if normalize_config_urls(cfg):
+        save_config(cfg)
+        log("Cleaned tracking parameters from URL(s) in config.yaml.")
+
     interval = max(60, int(cfg.get("poll_interval_seconds") or 180))
     jitter = max(0, int(cfg.get("jitter_seconds") if cfg.get("jitter_seconds") is not None else calc_jitter(interval)))
+    watch_urls = clean_url_list(cfg.get("watch_urls") or [], keep_query=False)
+    watch_names = [product_name_from_url(u) or u for u in watch_urls]
 
     if args.test_alert:
         pin = str(cfg.get("pincode") or "").strip()
-        mode = (
-            f"{len(cfg.get('watch_urls') or [])} specific link(s)"
-            if (cfg.get("watch_urls") and not cfg.get("search_queries"))
-            else "All Hot Wheels search"
-        )
+        if watch_urls and not cfg.get("search_queries"):
+            tracking = "\n" + "\n".join(f"• {nm}" for nm in watch_names)
+            mode = f"{len(watch_urls)} specific link(s){tracking}"
+        else:
+            mode = "All Hot Wheels search"
         ok = send_alert(
             cfg,
             "FirstCry Bot Test Alert",
@@ -789,9 +864,10 @@ def main():
 
     state = load_state()
     warmup_until = time.time() + (warmup_min * 60.0)
-    watch_count = len(cfg.get("watch_urls") or [])
-    mode_label = "specific links" if (watch_count and not cfg.get("search_queries")) else "search + links"
+    mode_label = "specific links" if (watch_urls and not cfg.get("search_queries")) else "search + links"
     log(f"Bot started ({mode_label}). Interval: {format_interval(interval)} (+0..{jitter}s jitter). Warmup: {warmup_min:.0f}m.")
+    for i, nm in enumerate(watch_names, 1):
+        log(f"  Tracking #{i}: {nm}")
 
     while not STOP_REQUESTED:
         t0 = time.time()
@@ -845,6 +921,10 @@ def main():
             unk_cnt = sum(1 for i in items if i["in_stock"] is None)
             extra = f" | warnings: {len(errors)}" if errors else ""
             log(f"Checked {len(items)} item(s) | In Stock: {in_cnt} | OOS: {oos_cnt} | Unknown: {unk_cnt}{extra} ({elapsed:.1f}s)")
+            for item in items:
+                status = "IN STOCK" if item["in_stock"] is True else ("OUT OF STOCK" if item["in_stock"] is False else "UNKNOWN")
+                price = f"Rs. {item['price']}" if item["price"] is not None else "N/A"
+                log(f"  - [{status}] {item['name']} ({price})")
             for title, body in process_state(items, state, cfg, warmup_until):
                 try:
                     send_alert(cfg, title, body)
