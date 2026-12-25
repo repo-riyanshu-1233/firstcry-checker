@@ -1,1 +1,12 @@
-
+config.yaml
+config.yml
+.env
+state.json
+bot.log
+bot.log.*
+*.log
+dumps/
+__pycache__/
+*.py[cod]
+*.bak
+*.zip
