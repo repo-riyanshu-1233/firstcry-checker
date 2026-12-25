@@ -1,12 +1,13 @@
-
 import argparse
 import hashlib
 import json
 import os
 import random
 import re
+import select
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,14 @@ STATE_PATH = BASE_DIR / "state.json"
 DUMP_DIR = BASE_DIR / "dumps"
 
 STOP_REQUESTED = False
+
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+RESET = "\033[0m"
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -47,6 +56,8 @@ BLOCK_MARKERS = (
     "enable javascript and cookies",
     "bot protection",
     "captcha-delivery",
+    "too many requests",
+    "rate limit",
 )
 
 OOS_PHRASES = (
@@ -71,6 +82,17 @@ def log(msg):
     print(f"[{ts}] {msg}", flush=True)
 
 
+def format_interval(seconds):
+    mins = seconds / 60.0
+    if float(mins).is_integer():
+        return f"{seconds}s ({int(mins)} min)"
+    return f"{seconds}s ({mins:.1f} min)"
+
+
+def calc_jitter(interval):
+    return min(20, max(5, interval // 12))
+
+
 def handle_stop(signum, frame):
     global STOP_REQUESTED
     STOP_REQUESTED = True
@@ -86,9 +108,18 @@ def load_config():
     return data
 
 
+def save_config(cfg):
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(
+        yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    os.replace(tmp, CONFIG_PATH)
+
+
 def load_state():
     if not STATE_PATH.exists():
-        return {"items": {}, "consecutive_failures": 0, "failure_alerted": False}
+        return {"items": {}, "consecutive_failures": 0, "failure_alerted": False, "rate_limit_alerted": False}
     try:
         data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
@@ -96,9 +127,10 @@ def load_state():
         data.setdefault("items", {})
         data.setdefault("consecutive_failures", 0)
         data.setdefault("failure_alerted", False)
+        data.setdefault("rate_limit_alerted", False)
         return data
     except Exception:
-        return {"items": {}, "consecutive_failures": 0, "failure_alerted": False}
+        return {"items": {}, "consecutive_failures": 0, "failure_alerted": False, "rate_limit_alerted": False}
 
 
 def save_state(state):
@@ -133,7 +165,7 @@ def is_blocked_html(status_code, html):
     if status_code in (403, 429, 503):
         return True
     low = (html or "").lower()
-    if len(low) < 800 and any(m in low for m in BLOCK_MARKERS):
+    if len(low) < 1200 and any(m in low for m in BLOCK_MARKERS):
         return True
     if any(m in low for m in ("cf-browser-verification", "attention required! | cloudflare", "verify you are human")):
         return True
@@ -505,9 +537,78 @@ def format_item_alert(item, tag, pincode):
     return title, body
 
 
+def read_line_timeout(timeout_sec):
+    deadline = time.time() + timeout_sec
+    while not STOP_REQUESTED and time.time() < deadline:
+        remaining = min(1.0, max(0.05, deadline - time.time()))
+        try:
+            ready, _, _ = select.select([sys.stdin], [], [], remaining)
+        except (ValueError, OSError):
+            return None
+        if ready:
+            line = sys.stdin.readline()
+            if line == "":
+                return None
+            return line.strip()
+    return None
+
+
+def prompt_new_interval(cfg, current_interval, wait_seconds=60):
+    print("")
+    print(f"{RED}{BOLD}╭────────────────────────────────────────╮{RESET}")
+    print(f"{RED}{BOLD}│{RESET}{YELLOW}{BOLD}    Rate limit! Please increase time    {RESET}{RED}{BOLD}│{RESET}")
+    print(f"{RED}{BOLD}│{RESET}{YELLOW}{BOLD}               intervals.               {RESET}{RED}{BOLD}│{RESET}")
+    print(f"{RED}{BOLD}╰────────────────────────────────────────╯{RESET}")
+    print(f"  {CYAN}›{RESET} Current interval: {BOLD}{format_interval(current_interval)}{RESET}")
+
+    if not sys.stdin.isatty():
+        print(f"  {DIM}Run 'bash setup.sh' to set a higher interval.{RESET}\n", flush=True)
+        return current_interval, False
+
+    deadline = time.time() + wait_seconds
+    while not STOP_REQUESTED and time.time() < deadline:
+        remaining = max(1, int(deadline - time.time()))
+        print(
+            f"{YELLOW}?{RESET} New interval in seconds {DIM}(min 60, Enter to keep, {remaining}s){RESET}: ",
+            end="",
+            flush=True,
+        )
+        raw = read_line_timeout(remaining)
+        if STOP_REQUESTED:
+            return current_interval, False
+        if raw is None:
+            print("")
+            log(f"No input received. Keeping current interval: {format_interval(current_interval)}")
+            return current_interval, False
+        if raw == "" or raw.lower() in ("n", "no"):
+            log(f"Keeping current interval: {format_interval(current_interval)}")
+            return current_interval, False
+        try:
+            new_val = int(raw)
+        except ValueError:
+            print(f"  {RED}!{RESET} Enter a valid number in seconds (e.g. 240 or 300).", flush=True)
+            continue
+        if new_val < 60:
+            print(f"  {RED}!{RESET} Minimum allowed interval is 60 seconds.", flush=True)
+            continue
+        cfg["poll_interval_seconds"] = new_val
+        cfg["jitter_seconds"] = calc_jitter(new_val)
+        save_config(cfg)
+        print(f"  {GREEN}✓{RESET} Interval updated to {BOLD}{format_interval(new_val)}{RESET} and saved.", flush=True)
+        if new_val <= current_interval:
+            print(f"  {YELLOW}!{RESET} Tip: Set higher than {current_interval}s if rate limit continues.", flush=True)
+        print("", flush=True)
+        return new_val, True
+
+    print("")
+    log(f"Keeping current interval: {format_interval(current_interval)}")
+    return current_interval, False
+
+
 def run_check_cycle(session, cfg, dump=False):
     found = {}
     errors = []
+    blocked = False
     watch_urls = [str(u).strip() for u in (cfg.get("watch_urls") or []) if str(u).strip()]
     search_queries = [str(q).strip() for q in (cfg.get("search_queries") or []) if str(q).strip()]
     search_urls = [str(u).strip() for u in (cfg.get("search_urls") or []) if str(u).strip()]
@@ -519,6 +620,7 @@ def run_check_cycle(session, cfg, dump=False):
                 p = save_dump(f"watch_{idx}", html)
                 log(f"Saved HTML dump: {p.name} (HTTP {status})")
             if is_blocked_html(status, html):
+                blocked = True
                 p = save_dump(f"blocked_watch_{idx}", html)
                 errors.append(f"HTTP {status} / blocked on watch link #{idx} (saved {p.name})")
                 continue
@@ -538,6 +640,7 @@ def run_check_cycle(session, cfg, dump=False):
                 p = save_dump(f"search_{idx}", html)
                 log(f"Saved HTML dump: {p.name} (HTTP {status})")
             if is_blocked_html(status, html):
+                blocked = True
                 p = save_dump(f"blocked_search_{idx}", html)
                 errors.append(f"HTTP {status} / blocked on search #{idx} (saved {p.name})")
                 continue
@@ -550,7 +653,7 @@ def run_check_cycle(session, cfg, dump=False):
         except Exception as exc:
             errors.append(f"Search #{idx} error: {exc}")
 
-    return list(found.values()), errors
+    return list(found.values()), errors, blocked
 
 
 def process_state(items, state, cfg, warmup_until):
@@ -644,6 +747,8 @@ def main():
     args = parser.parse_args()
 
     cfg = load_config()
+    interval = max(60, int(cfg.get("poll_interval_seconds") or 180))
+    jitter = max(0, int(cfg.get("jitter_seconds") if cfg.get("jitter_seconds") is not None else calc_jitter(interval)))
 
     if args.test_alert:
         pin = str(cfg.get("pincode") or "").strip()
@@ -655,7 +760,12 @@ def main():
         ok = send_alert(
             cfg,
             "FirstCry Bot Test Alert",
-            f"Your Termux stock watcher is working!\nMode: {mode}\nPincode: {pin or 'All India'}",
+            (
+                f"Your Termux stock watcher is working!\n"
+                f"Mode: {mode}\n"
+                f"Interval: {format_interval(interval)}\n"
+                f"Pincode: {pin or 'All India'}"
+            ),
         )
         if not ok:
             raise RuntimeError("No alert channel enabled in config.yaml")
@@ -665,15 +775,15 @@ def main():
     session = requests.Session()
 
     if args.once:
-        items, errors = run_check_cycle(session, cfg, dump=args.dump)
+        items, errors, blocked = run_check_cycle(session, cfg, dump=args.dump)
         print_once_report(items, errors)
+        if blocked:
+            prompt_new_interval(cfg, interval, wait_seconds=60)
         return
 
     signal.signal(signal.SIGINT, handle_stop)
     signal.signal(signal.SIGTERM, handle_stop)
 
-    interval = max(60, int(cfg.get("poll_interval_seconds") or 300))
-    jitter = max(0, int(cfg.get("jitter_seconds") or 20))
     warmup_min = float(cfg.get("warmup_minutes") or 10)
     fail_threshold = max(1, int(cfg.get("failure_alert_threshold") or 5))
 
@@ -681,17 +791,43 @@ def main():
     warmup_until = time.time() + (warmup_min * 60.0)
     watch_count = len(cfg.get("watch_urls") or [])
     mode_label = "specific links" if (watch_count and not cfg.get("search_queries")) else "search + links"
-    log(f"Bot started ({mode_label}). Interval: {interval}s (+0..{jitter}s jitter). Warmup: {warmup_min:.0f}m.")
+    log(f"Bot started ({mode_label}). Interval: {format_interval(interval)} (+0..{jitter}s jitter). Warmup: {warmup_min:.0f}m.")
 
     while not STOP_REQUESTED:
         t0 = time.time()
-        items, errors = run_check_cycle(session, cfg, dump=args.dump)
+        items, errors, blocked = run_check_cycle(session, cfg, dump=args.dump)
         elapsed = time.time() - t0
+        extra_cooldown = 0
+
+        if blocked:
+            if not state.get("rate_limit_alerted"):
+                try:
+                    send_alert(
+                        cfg,
+                        "FirstCry Bot Rate Limit",
+                        (
+                            "Rate limit! Please increase time intervals.\n"
+                            f"Current interval: {format_interval(interval)}\n"
+                            f"Error: {errors[0] if errors else 'Blocked response'}"
+                        ),
+                    )
+                    state["rate_limit_alerted"] = True
+                except Exception as exc:
+                    log(f"Failed to send rate-limit alert: {exc}")
+            new_interval, updated = prompt_new_interval(cfg, interval, wait_seconds=60)
+            if updated:
+                interval = new_interval
+                jitter = int(cfg.get("jitter_seconds") or calc_jitter(interval))
+                state["rate_limit_alerted"] = False
+            else:
+                extra_cooldown = max(interval, 300) - interval
+        elif items:
+            state["rate_limit_alerted"] = False
 
         if errors and not items:
             state["consecutive_failures"] = int(state.get("consecutive_failures") or 0) + 1
             log(f"Check failed ({state['consecutive_failures']}/{fail_threshold}): {errors[0]}")
-            if state["consecutive_failures"] >= fail_threshold and not state.get("failure_alerted"):
+            if not blocked and state["consecutive_failures"] >= fail_threshold and not state.get("failure_alerted"):
                 try:
                     send_alert(
                         cfg,
@@ -718,8 +854,12 @@ def main():
 
         save_state(state)
 
-        sleep_for = interval + random.randint(0, jitter)
-        log(f"Next check in {sleep_for}s ({sleep_for / 60:.1f} min)")
+        if STOP_REQUESTED:
+            break
+
+        sleep_for = interval + extra_cooldown + random.randint(0, jitter)
+        note = " (rate-limit cooldown)" if extra_cooldown > 0 else ""
+        log(f"Next check in {sleep_for}s ({sleep_for / 60:.1f} min){note}")
         end_sleep = time.time() + sleep_for
         while not STOP_REQUESTED and time.time() < end_sleep:
             time.sleep(min(1.0, max(0.1, end_sleep - time.time())))
