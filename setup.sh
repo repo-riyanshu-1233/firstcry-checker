@@ -65,8 +65,8 @@ DEFAULTS = {
     "must_contain": ["hot wheels", "hotwheels"],
     "only_if_name_has": [],
     "watch_urls": [],
-    "poll_interval_seconds": 300,
-    "jitter_seconds": 20,
+    "poll_interval_seconds": 180,
+    "jitter_seconds": 15,
     "min_out_of_stock_minutes": 15,
     "warmup_minutes": 10,
     "gone_minutes": 180,
@@ -102,6 +102,30 @@ def ask_pincode():
             return raw
         print(f"  {R}!{X} Enter a valid 6-digit pincode or press Enter.")
 
+def ask_interval():
+    while True:
+        raw = input(f"{C}›{X} Interval in seconds {D}(default: 180){X}: ").strip()
+        if not raw:
+            return 180
+        try:
+            val = int(raw)
+        except ValueError:
+            print(f"  {R}!{X} Enter a valid number (e.g. 120, 180, 300).")
+            continue
+        if val < 60:
+            print(f"  {R}!{X} Minimum allowed interval is 60 seconds.")
+            continue
+        return val
+
+def format_interval(seconds):
+    mins = seconds / 60.0
+    if float(mins).is_integer():
+        return f"{seconds}s ({int(mins)} min)"
+    return f"{seconds}s ({mins:.1f} min)"
+
+def calc_jitter(interval):
+    return min(20, max(5, interval // 12))
+
 def ask_nonempty(prompt):
     while True:
         val = input(f"{C}›{X} {prompt}").strip()
@@ -129,11 +153,11 @@ def short_url(u):
 cfg = dict(DEFAULTS)
 cfg["alerts"] = {"telegram": dict(DEFAULTS["alerts"]["telegram"]), "termux": dict(DEFAULTS["alerts"]["termux"])}
 
-header("STEP 1 OF 3  •  PINCODE", "Optional label for delivery alerts")
+header("STEP 1 OF 4  •  PINCODE", "Optional label for delivery alerts")
 print(f"{D}Leave blank to track sitewide stock.{X}\n")
 cfg["pincode"] = ask_pincode()
 
-header("STEP 2 OF 3  •  HOT WHEELS", "Skip = All cars | Link = Selected")
+header("STEP 2 OF 4  •  HOT WHEELS", "Skip = All cars | Link = Selected")
 print(f"{D}• Blank Enter   -> All Hot Wheels{X}")
 print(f"{D}• FirstCry Link -> Only those car(s){X}\n")
 
@@ -167,7 +191,15 @@ else:
     cfg["only_if_name_has"] = []
     cfg["watch_urls"] = []
 
-header("STEP 3 OF 3  •  TELEGRAM", "Enter bot details for alerts")
+header("STEP 3 OF 4  •  CHECK INTERVAL", "Choose how often to check stock")
+print(f"{D}• 60  = 1 min   • 120 = 2 min{X}")
+print(f"{D}• 180 = 3 min   • 300 = 5 min (safer){X}\n")
+
+interval = ask_interval()
+cfg["poll_interval_seconds"] = interval
+cfg["jitter_seconds"] = calc_jitter(interval)
+
+header("STEP 4 OF 4  •  TELEGRAM", "Enter bot details for alerts")
 print(f"{D}1. @BotFather  -> /newbot -> Bot Token{X}")
 print(f"{D}   (Press Start inside your new bot){X}")
 print(f"{D}2. @userinfobot -> /start  -> User ID{X}\n")
@@ -194,7 +226,7 @@ if urls:
         print(f"             {D}{i}. {short_url(u)}{X}")
 else:
     print(f"  {B}Mode     :{X} {C}All Hot Wheels (Search){X}")
-print(f"  {B}Interval :{{X}} Every 5 minutes (300s)")
+print(f"  {B}Interval :{X} Every {format_interval(interval)}")
 print(f"  {B}Telegram :{X} {mask_token(tg_token)} | ID: {tg_chat}")
 print()
 print(f"{C}{'─' * (W + 2)}{X}")
@@ -229,4 +261,3 @@ if [ "$RUN_NOW" = "y" ] || [ "$RUN_NOW" = "Y" ]; then
         exit 1
     fi
 fi
-
